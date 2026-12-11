@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
+import time
 from typing import Any
 
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field, field_validator
 
+logger = logging.getLogger(__name__)
 
 DEFAULT_EMBED_MODEL = "gemini-embedding-001"
-DEFAULT_GEN_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEN_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEN_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-3-flash-preview",
+)
+RETRY_BACKOFF_SECONDS = (1, 2)
 
 SYSTEM_INSTRUCTION = """You are ResumeLens AI, an objective, evidence-grounded technical recruiter copilot.
 
@@ -206,14 +215,89 @@ def retrieve_top_chunks(
     return scored_chunks[:top_k]
 
 
+def _build_gen_model_candidates() -> list[str]:
+    """Return ordered, deduplicated Gemini generation models starting with GEMINI_GEN_MODEL."""
+    primary = (
+        os.getenv("GEMINI_GEN_MODEL", DEFAULT_GEN_MODEL) or ""
+    ).strip() or DEFAULT_GEN_MODEL
+    return list(dict.fromkeys(m for m in (primary, *FALLBACK_GEN_MODELS) if m))
+
+
+def _is_unavailable_error(exc: Exception) -> bool:
+    """Detect Gemini 503 / UNAVAILABLE transient high-demand errors."""
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    text = str(exc).upper()
+    return code == 503 or status == "UNAVAILABLE" or "503" in text or "UNAVAILABLE" in text
+
+
+def _is_not_found_error(exc: Exception) -> bool:
+    """Detect Gemini 404 / NOT_FOUND model unavailability errors."""
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    text = str(exc).upper()
+    return code == 404 or status == "NOT_FOUND" or "404" in text or "NOT_FOUND" in text
+
+
+def _generate_with_retry_and_fallback(
+    client: genai.Client,
+    contents: str,
+    config: types.GenerateContentConfig,
+):
+    """Call generate_content with per-model 503 retries and automatic model fallback."""
+    candidates = _build_gen_model_candidates()
+    last_error: Exception | None = None
+
+    for model_name in candidates:
+        max_attempts = 1 + len(RETRY_BACKOFF_SECONDS)
+        for attempt in range(max_attempts):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_error = exc
+                if _is_unavailable_error(exc):
+                    if attempt < len(RETRY_BACKOFF_SECONDS):
+                        delay = RETRY_BACKOFF_SECONDS[attempt]
+                        logger.warning(
+                            "Gemini model '%s' returned 503 UNAVAILABLE (attempt %d/%d); retrying in %ds.",
+                            model_name,
+                            attempt + 1,
+                            max_attempts,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    logger.warning(
+                        "Gemini model '%s' remained 503 UNAVAILABLE after %d attempts; falling back.",
+                        model_name,
+                        max_attempts,
+                    )
+                    break
+
+                if _is_not_found_error(exc):
+                    logger.warning(
+                        "Gemini model '%s' returned 404 NOT_FOUND; falling back to next model.",
+                        model_name,
+                    )
+                    break
+
+                raise
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No Gemini generation models configured.")
+
+
 def evaluate_candidate_fit(
     top_chunks: list[dict[str, Any]],
     jd_text: str,
     client: genai.Client,
 ) -> dict[str, Any]:
     """Evaluate candidate fit strictly from retrieved resume chunks using structured JSON."""
-    gen_model = (os.getenv("GEMINI_GEN_MODEL") or "").strip() or DEFAULT_GEN_MODEL
-
     formatted_chunks = "\n\n".join(
         f"[Chunk #{chunk['index']} | similarity={chunk['score']:.4f}]\n{chunk['text']}"
         for chunk in top_chunks
@@ -227,15 +311,16 @@ def evaluate_candidate_fit(
         "Produce the candidate evaluation strictly following the JSON schema."
     )
 
-    response = client.models.generate_content(
-        model=gen_model,
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        temperature=0.1,
+        response_mime_type="application/json",
+        response_schema=CandidateFitEvaluation,
+    )
+    response = _generate_with_retry_and_fallback(
+        client=client,
         contents=user_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.1,
-            response_mime_type="application/json",
-            response_schema=CandidateFitEvaluation,
-        ),
+        config=config,
     )
 
     if response.parsed is not None:

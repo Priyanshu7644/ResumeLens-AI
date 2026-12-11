@@ -6,11 +6,12 @@ import io
 import json
 import re
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, override_settings
+from google.genai import errors as genai_errors
 
 from .rag_engine import (
     DEFAULT_GEN_MODEL,
@@ -143,8 +144,8 @@ class RetrievalAndEvaluationTests(TestCase):
         self.assertEqual(config.response_mime_type, "application/json")
         self.assertIn("PROMPT-INJECTION", config.system_instruction)
 
-    def test_evaluate_candidate_fit_defaults_to_gemini_4_hydrogen(self):
-        self.assertEqual(DEFAULT_GEN_MODEL, "gemini-4-hydrogen")
+    def test_evaluate_candidate_fit_defaults_to_gemini_3_5_flash_lite(self):
+        self.assertEqual(DEFAULT_GEN_MODEL, "gemini-3.5-flash-lite")
         payload = {
             "fitScore": 75,
             "summary": "Good match. Solid backend experience.",
@@ -167,7 +168,7 @@ class RetrievalAndEvaluationTests(TestCase):
             )
             self.assertEqual(
                 client.models.generate_content.call_args.kwargs["model"],
-                "gemini-4-hydrogen",
+                "gemini-3.5-flash-lite",
             )
 
         with patch.dict("os.environ", {"GEMINI_GEN_MODEL": "custom-gemini-model"}):
@@ -180,6 +181,107 @@ class RetrievalAndEvaluationTests(TestCase):
                 client.models.generate_content.call_args.kwargs["model"],
                 "custom-gemini-model",
             )
+
+    @patch("api.rag_engine.time.sleep")
+    def test_evaluate_candidate_fit_retries_503_with_backoff_then_succeeds(self, mock_sleep):
+        payload = {
+            "fitScore": 80,
+            "summary": "Strong match. Verified Python skills.",
+            "matchedSkills": ["Python"],
+            "missingSkills": [],
+            "evidenceQuotes": [],
+            "interviewQuestions": [],
+        }
+        err_503 = genai_errors.APIError(
+            503,
+            {"error": {"code": 503, "status": "UNAVAILABLE", "message": "High demand"}},
+        )
+        client = MagicMock()
+        client.models.generate_content.side_effect = [
+            err_503,
+            err_503,
+            SimpleNamespace(parsed=None, text=json.dumps(payload)),
+        ]
+
+        with patch.dict("os.environ", {"GEMINI_GEN_MODEL": "gemini-3.5-flash-lite"}):
+            result = evaluate_candidate_fit(
+                [{"index": 0, "text": "Python developer", "score": 0.9}],
+                "Python role",
+                client,
+            )
+
+        self.assertEqual(result["fitScore"], 80)
+        self.assertEqual(mock_sleep.call_args_list, [call(1), call(2)])
+        self.assertEqual(client.models.generate_content.call_count, 3)
+
+    @patch("api.rag_engine.time.sleep")
+    def test_evaluate_candidate_fit_falls_back_across_models_on_503_and_404(self, mock_sleep):
+        payload = {
+            "fitScore": 78,
+            "summary": "Solid backend fit. Verified via fallback model.",
+            "matchedSkills": ["Django"],
+            "missingSkills": [],
+            "evidenceQuotes": [],
+            "interviewQuestions": [],
+        }
+        err_503 = genai_errors.APIError(
+            503,
+            {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Overloaded"}},
+        )
+        err_404 = genai_errors.APIError(
+            404,
+            {"error": {"code": 404, "status": "NOT_FOUND", "message": "Model not found"}},
+        )
+        client = MagicMock()
+        client.models.generate_content.side_effect = [
+            err_503,
+            err_503,
+            err_503,  # Exhausts gemini-3.5-flash-lite
+            err_404,  # Immediate fallback from gemini-4-hydrogen
+            SimpleNamespace(parsed=None, text=json.dumps(payload)),  # Succeeds on gemini-3-flash-preview
+        ]
+
+        with patch.dict("os.environ", {"GEMINI_GEN_MODEL": "gemini-3.5-flash-lite"}):
+            result = evaluate_candidate_fit(
+                [{"index": 0, "text": "Django developer", "score": 0.9}],
+                "Django role",
+                client,
+            )
+
+        self.assertEqual(result["fitScore"], 78)
+        tried_models = [
+            c.kwargs["model"] for c in client.models.generate_content.call_args_list
+        ]
+        self.assertEqual(
+            tried_models,
+            [
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                "gemini-4-hydrogen",
+                "gemini-3-flash-preview",
+            ],
+        )
+        self.assertEqual(mock_sleep.call_args_list, [call(1), call(2)])
+
+    @patch("api.rag_engine.time.sleep")
+    def test_evaluate_candidate_fit_raises_immediately_on_non_transient_error(self, mock_sleep):
+        err_401 = genai_errors.APIError(
+            401,
+            {"error": {"code": 401, "status": "UNAUTHENTICATED", "message": "Bad key"}},
+        )
+        client = MagicMock()
+        client.models.generate_content.side_effect = err_401
+
+        with self.assertRaises(genai_errors.APIError):
+            evaluate_candidate_fit(
+                [{"index": 0, "text": "Python developer", "score": 0.9}],
+                "Python role",
+                client,
+            )
+
+        self.assertEqual(client.models.generate_content.call_count, 1)
+        mock_sleep.assert_not_called()
 
 
 class ApiViewsTests(TestCase):
