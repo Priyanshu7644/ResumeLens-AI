@@ -1,0 +1,15 @@
+# Environment & secrets
+.env
+.env.local
+server/.env
+client/.env
+
+# Python
+server/venv/
+**/__pycache__/
+*.py[cod]
+*.sqlite3
+
+# Node / Vite
+client/node_modules/
+client/dist/
